@@ -593,19 +593,79 @@ function pruneMemoryCacheToActiveFiles(): void {
 function mergeHydratedAuthStore(remoteRecordsMeta?: Record<string, Record<string, unknown>>): void {
   if (!remoteRecordsMeta || !remoteRecordsMeta[AUTH_META_KEY]) return;
   const remoteAuth = normalizeAuthStore(remoteRecordsMeta[AUTH_META_KEY]);
-  const localTime = authoritativeAuthStore.updatedAt
-    ? Date.parse(authoritativeAuthStore.updatedAt) || 0
-    : 0;
-  const remoteTime = remoteAuth.updatedAt ? Date.parse(remoteAuth.updatedAt) || 0 : 0;
+  let changed = false;
 
-  // Adopt remote auth store if local has no admin yet, or remote is newer
+  // 1. Merge Admin account independently so officer updates never wipe out admin credentials
+  const localAdminTime = authoritativeAuthStore.admin?.updatedAt
+    ? Date.parse(authoritativeAuthStore.admin.updatedAt) || 0
+    : 0;
+  const remoteAdminTime = remoteAuth.admin?.updatedAt
+    ? Date.parse(remoteAuth.admin.updatedAt) || 0
+    : 0;
+
   if (
     (!authoritativeAuthStore.admin?.credential && remoteAuth.admin?.credential) ||
-    remoteTime > localTime
+    (remoteAuth.admin?.credential && remoteAdminTime > localAdminTime)
   ) {
-    authoritativeAuthStore = remoteAuth;
+    authoritativeAuthStore.admin = remoteAuth.admin;
+    changed = true;
+  }
+
+  // 2. Merge each of the 6 Department Officer accounts independently
+  for (const deptId of DEPARTMENT_IDS) {
+    const localOff = authoritativeAuthStore.officers[deptId];
+    const remoteOff = remoteAuth.officers[deptId];
+    if (!remoteOff) continue;
+    const localOffTime = localOff?.updatedAt ? Date.parse(localOff.updatedAt) || 0 : 0;
+    const remoteOffTime = remoteOff.updatedAt ? Date.parse(remoteOff.updatedAt) || 0 : 0;
+
+    if (
+      (!localOff?.credential && remoteOff.credential) ||
+      (remoteOff.credential && remoteOffTime > localOffTime) ||
+      (!localOff?.credential && !remoteOff.credential && remoteOffTime > localOffTime)
+    ) {
+      authoritativeAuthStore.officers[deptId] = remoteOff;
+      changed = true;
+    }
+  }
+
+  const localStoreTime = authoritativeAuthStore.updatedAt
+    ? Date.parse(authoritativeAuthStore.updatedAt) || 0
+    : 0;
+  const remoteStoreTime = remoteAuth.updatedAt ? Date.parse(remoteAuth.updatedAt) || 0 : 0;
+  if (remoteStoreTime > localStoreTime) {
+    authoritativeAuthStore.updatedAt = remoteAuth.updatedAt;
+    changed = true;
+  }
+
+  if (changed) {
     persistLocalAuthStore();
   }
+}
+
+function ensureEnvAdminSyncedToStore(): boolean {
+  const envPassword = getEnvAdminPassword();
+  if (!envPassword) return false;
+  if (
+    authoritativeAuthStore.admin?.credential &&
+    authoritativeAuthStore.admin.credential.algo === 'pbkdf2-sha256' &&
+    verifyPasswordHash(envPassword, authoritativeAuthStore.admin.credential)
+  ) {
+    return false;
+  }
+  const nowIso = new Date().toISOString();
+  authoritativeAuthStore.admin = {
+    officerName:
+      authoritativeAuthStore.admin?.officerName || 'Medical Officer I/C (PHC Bhada)',
+    designation:
+      authoritativeAuthStore.admin?.designation || 'MO I/C · NQAS Nodal Admin',
+    credential: hashPassword(envPassword),
+    authVersion: (authoritativeAuthStore.admin?.authVersion || 0) + 1,
+    updatedAt: nowIso,
+  };
+  authoritativeAuthStore.updatedAt = nowIso;
+  persistLocalAuthStore();
+  return true;
 }
 
 let inFlightManifestSync: Promise<void> | null = null;
@@ -868,9 +928,12 @@ async function startServer() {
   // GET /api/auth/status -> Public status check for Login vs First-Run Setup
   app.get('/api/auth/status', async (_req, res) => {
     try {
-      if (!hasHydratedFromDrive) {
+      if (!hasHydratedFromDrive || Date.now() - lastRemoteHydrateAt > 5000) {
         await hydrateFromRemoteGoogleDriveOnce();
         lastRemoteHydrateAt = Date.now();
+      }
+      if (ensureEnvAdminSyncedToStore()) {
+        void syncManifestToGoogleDrive();
       }
       const configuredDepartments = DEPARTMENT_IDS.filter((deptId) =>
         Boolean(authoritativeAuthStore.officers[deptId]?.credential)
@@ -950,6 +1013,12 @@ async function startServer() {
       };
 
       const nextOfficers = createDefaultOfficersMap();
+      for (const deptId of DEPARTMENT_IDS) {
+        const existingOff = authoritativeAuthStore.officers[deptId];
+        if (existingOff) {
+          nextOfficers[deptId] = { ...existingOff };
+        }
+      }
       if (officers && typeof officers === 'object') {
         for (const deptId of DEPARTMENT_IDS) {
           const cfg = officers[deptId];
@@ -1044,11 +1113,14 @@ async function startServer() {
       if (normalizedUsername === 'admin') {
         const envPassword = getEnvAdminPassword();
         let valid = false;
-        if (envPassword.length > 0) {
-          valid = verifyPlaintextConstantTime(password, envPassword);
-        } else if (authoritativeAuthStore.admin?.credential) {
-          valid = verifyPasswordHash(password, authoritativeAuthStore.admin.credential);
-        } else {
+        if (
+          authoritativeAuthStore.admin?.credential &&
+          verifyPasswordHash(password, authoritativeAuthStore.admin.credential)
+        ) {
+          valid = true;
+        } else if (envPassword.length > 0 && verifyPlaintextConstantTime(password, envPassword)) {
+          valid = true;
+        } else if (!authoritativeAuthStore.admin?.credential && envPassword.length === 0) {
           res.status(403).json({
             ok: false,
             error: 'Admin password has not been set up yet. Complete first-run setup first.',
@@ -1066,18 +1138,27 @@ async function startServer() {
         }
 
         clearFailedLogin(rateKey);
-        // Transparently upgrade legacy scrypt admin hash to cross-platform PBKDF2-SHA256
-        if (
-          envPassword.length === 0 &&
-          authoritativeAuthStore.admin?.credential &&
-          authoritativeAuthStore.admin.credential.algo !== 'pbkdf2-sha256'
-        ) {
+        // Always ensure the verified Admin password is saved in Google Drive as a PBKDF2-SHA256 hash
+        // so both AI Studio and GitHub Pages share the exact same Admin login credential.
+        const needsDriveAdminSync =
+          !authoritativeAuthStore.admin?.credential ||
+          authoritativeAuthStore.admin.credential.algo !== 'pbkdf2-sha256' ||
+          !verifyPasswordHash(password, authoritativeAuthStore.admin.credential);
+        if (needsDriveAdminSync) {
           const nowIso = new Date().toISOString();
-          authoritativeAuthStore.admin.credential = hashPassword(password);
-          authoritativeAuthStore.admin.updatedAt = nowIso;
+          authoritativeAuthStore.admin = {
+            officerName:
+              authoritativeAuthStore.admin?.officerName || 'Medical Officer I/C (PHC Bhada)',
+            designation:
+              authoritativeAuthStore.admin?.designation || 'MO I/C · NQAS Nodal Admin',
+            credential: hashPassword(password),
+            authVersion: authoritativeAuthStore.admin?.authVersion || 1,
+            updatedAt: nowIso,
+          };
           authoritativeAuthStore.updatedAt = nowIso;
           persistLocalAuthStore();
-          void syncManifestToGoogleDrive();
+          await syncManifestToGoogleDrive();
+          lastRemoteHydrateAt = Date.now();
         }
         const officerName =
           authoritativeAuthStore.admin?.officerName || 'Medical Officer I/C (PHC Bhada)';
@@ -1321,18 +1402,14 @@ async function startServer() {
       const nowIso = new Date().toISOString();
 
       if (user.role === 'admin') {
-        if (getEnvAdminPassword().length > 0) {
-          res.status(400).json({
-            ok: false,
-            error:
-              'Admin password is managed by the NQAS_ADMIN_PASSWORD environment secret. Update it in Settings -> Secrets.',
-          });
-          return;
-        }
-        if (
-          !authoritativeAuthStore.admin?.credential ||
-          !verifyPasswordHash(currentPassword, authoritativeAuthStore.admin.credential)
-        ) {
+        const envPassword = getEnvAdminPassword();
+        const matchesStored =
+          Boolean(authoritativeAuthStore.admin?.credential) &&
+          verifyPasswordHash(currentPassword, authoritativeAuthStore.admin!.credential!);
+        const matchesEnv =
+          envPassword.length > 0 && verifyPlaintextConstantTime(currentPassword, envPassword);
+
+        if (!matchesStored && !matchesEnv) {
           res.status(401).json({
             ok: false,
             error: 'Current password is incorrect.',
@@ -1341,9 +1418,12 @@ async function startServer() {
         }
 
         authoritativeAuthStore.admin = {
-          ...authoritativeAuthStore.admin,
+          officerName:
+            authoritativeAuthStore.admin?.officerName || 'Medical Officer I/C (PHC Bhada)',
+          designation:
+            authoritativeAuthStore.admin?.designation || 'MO I/C · NQAS Nodal Admin',
           credential: hashPassword(newPassword),
-          authVersion: authoritativeAuthStore.admin.authVersion + 1,
+          authVersion: (authoritativeAuthStore.admin?.authVersion || 1) + 1,
           updatedAt: nowIso,
         };
         authoritativeAuthStore.updatedAt = nowIso;

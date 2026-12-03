@@ -318,14 +318,51 @@ export function ingestRemoteAuthStoreFromManifest(
 function mergeIntoStaticAuthStore(rawRemote: unknown): boolean {
   const remote = normalizeStaticAuthStore(rawRemote);
   if (!remote.admin?.credential && !remote.updatedAt) return false;
+  let changed = false;
+
+  // 1. Merge Admin credential independently so officer updates never wipe out admin password
+  const localAdminTime = staticAuthStore.admin?.updatedAt
+    ? Date.parse(staticAuthStore.admin.updatedAt) || 0
+    : 0;
+  const remoteAdminTime = remote.admin?.updatedAt ? Date.parse(remote.admin.updatedAt) || 0 : 0;
+
+  if (
+    (!staticAuthStore.admin?.credential && remote.admin?.credential) ||
+    (remote.admin?.credential && remoteAdminTime > localAdminTime)
+  ) {
+    staticAuthStore.admin = remote.admin;
+    changed = true;
+  }
+
+  // 2. Merge each of the 6 Department Officer accounts independently
+  for (const deptId of DEPARTMENT_IDS) {
+    const localOff = staticAuthStore.officers[deptId];
+    const remoteOff = remote.officers[deptId];
+    if (!remoteOff) continue;
+    const localOffTime = localOff?.updatedAt ? Date.parse(localOff.updatedAt) || 0 : 0;
+    const remoteOffTime = remoteOff.updatedAt ? Date.parse(remoteOff.updatedAt) || 0 : 0;
+
+    if (
+      (!localOff?.credential && remoteOff.credential) ||
+      (remoteOff.credential && remoteOffTime > localOffTime) ||
+      (!localOff?.credential && !remoteOff.credential && remoteOffTime > localOffTime)
+    ) {
+      staticAuthStore.officers[deptId] = remoteOff;
+      changed = true;
+    }
+  }
+
   const localTime = staticAuthStore.updatedAt ? Date.parse(staticAuthStore.updatedAt) || 0 : 0;
   const remoteTime = remote.updatedAt ? Date.parse(remote.updatedAt) || 0 : 0;
-  if ((!staticAuthStore.admin?.credential && remote.admin?.credential) || remoteTime > localTime) {
-    staticAuthStore = remote;
-    void saveStaticAuthStoreToIdb(remote);
-    return true;
+  if (remoteTime > localTime) {
+    staticAuthStore.updatedAt = remote.updatedAt;
+    changed = true;
   }
-  return false;
+
+  if (changed) {
+    void saveStaticAuthStoreToIdb(staticAuthStore);
+  }
+  return changed;
 }
 
 function openStaticAuthIdb(): Promise<IDBDatabase | null> {
@@ -600,9 +637,12 @@ async function persistStaticAuthStoreToDriveAndIdb(store: StaticAuthStoreState):
   // Non-destructively merge __NQAS_AUTH_V1__ into the latest Google Drive manifest
   try {
     const existing = await fetchRemoteDriveManifestForStaticAuth();
+    if (existing?.recordsMeta && existing.recordsMeta[AUTH_META_KEY]) {
+      mergeIntoStaticAuthStore(existing.recordsMeta[AUTH_META_KEY]);
+    }
     const mergedRecordsMeta: Record<string, unknown> = {
       ...(existing?.recordsMeta || {}),
-      [AUTH_META_KEY]: store,
+      [AUTH_META_KEY]: staticAuthStore,
     };
     const payload = {
       version: 1,
@@ -724,6 +764,12 @@ export async function submitInitialSetup(
     };
 
     const nextOfficers = createDefaultStaticOfficersMap();
+    for (const deptId of DEPARTMENT_IDS) {
+      const existingOff = current.officers[deptId];
+      if (existingOff) {
+        nextOfficers[deptId] = { ...existingOff };
+      }
+    }
     if (payload.officers && typeof payload.officers === 'object') {
       for (const deptId of DEPARTMENT_IDS) {
         const cfg = payload.officers[deptId];
