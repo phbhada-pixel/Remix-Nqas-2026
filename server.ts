@@ -1,25 +1,25 @@
-import express, { NextFunction, Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 
-import { DepartmentId } from './src/data/nqasData';
+import type { DepartmentId } from './src/data/nqasData.ts';
 import {
   DEPARTMENT_IDS,
   NQAS_DEPARTMENTS,
   isValidDepartmentId,
   resolveDepartmentForPointId,
   resolveDepartmentForRecordNo,
-} from './src/data/departmentsData';
+} from './src/data/departmentsData.ts';
 import {
-  DriveLockState,
+  type DriveLockState,
   decodeBase64Utf8Json,
   embedLocksIntoRecordsMeta,
   extractLocksFromManifestPayload,
   normalizeLockState,
   type ManifestLockPayloadLike,
-} from './src/utils/nqasLogic';
+} from './src/utils/nqasLogic.ts';
 
 const HARDCODED_APPS_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbw71twBlKLyHtp9nXvd8zGCgLhd3eKO5f3EUKqs6fsBPhWHe9E4FlyaPzNwA2Jrb9nDow/exec';
@@ -657,6 +657,7 @@ async function hydrateFromRemoteGoogleDriveOnce(preferredManifestId?: string): P
         method: 'GET',
         redirect: 'follow',
         cache: 'no-store',
+        signal: AbortSignal.timeout(4500),
       }
     );
     if (scriptRes.ok) {
@@ -712,6 +713,7 @@ async function hydrateFromRemoteGoogleDriveOnce(preferredManifestId?: string): P
                 method: 'GET',
                 redirect: 'follow',
                 cache: 'no-store',
+                signal: AbortSignal.timeout(4500),
               }
             );
             if (manifestRes.ok) {
@@ -786,7 +788,10 @@ async function hydrateFromRemoteGoogleDriveOnce(preferredManifestId?: string): P
     const driveUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(
       targetId
     )}`;
-    const res = await fetch(driveUrl, { redirect: 'follow' });
+    const res = await fetch(driveUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(4500),
+    });
     if (!res.ok) return;
     const text = await res.text();
     const parsed = JSON.parse(text) as Partial<DriveManifestState>;
@@ -2008,11 +2013,18 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
+    const vitePromise = createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));

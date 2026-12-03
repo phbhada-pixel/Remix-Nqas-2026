@@ -1,12 +1,12 @@
 import {
   AREAS_OF_CONCERN,
-  DepartmentId,
-  EvidenceFile,
+  type DepartmentId,
+  type EvidenceFile,
   NQAS_RECORDS_2026,
-  NqasMisalRecord,
-  NqasReferencePoint,
-} from './nqasData';
-import { formatMarathiAssessmentMethod } from './nqasToolkitMarathiData';
+  type NqasMisalRecord,
+  type NqasReferencePoint,
+} from './nqasData.ts';
+import { formatMarathiAssessmentMethod } from './nqasToolkitMarathiData.ts';
 
 export interface DepartmentDefinition {
   id: DepartmentId;

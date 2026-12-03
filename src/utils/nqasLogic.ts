@@ -1,11 +1,11 @@
 import {
   ALL_NQAS_POINTS,
   AREAS_OF_CONCERN,
-  EvidenceFile,
+  type EvidenceFile,
   NQAS_RECORDS_2026,
-  NqasMisalRecord,
-  NqasReferencePoint,
-} from '../data/nqasData';
+  type NqasMisalRecord,
+  type NqasReferencePoint,
+} from '../data/nqasData.ts';
 
 export type PointStatusFilter = 'all' | 'pending' | 'completed';
 

@@ -2,7 +2,7 @@ import {
   POINT_TOOLKIT_META,
   RECORD_TOOLKIT_META,
   formatMarathiAssessmentMethod,
-} from './nqasToolkitMarathiData';
+} from './nqasToolkitMarathiData.ts';
 
 export interface EvidenceFile {
   id: string;
