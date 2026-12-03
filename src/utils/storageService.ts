@@ -3,8 +3,18 @@ import {
   ALL_PHC_POINTS_2026,
   DEPARTMENT_IDS,
   DEPARTMENT_RECORDS_MAP,
+  resolveDepartmentForPointId,
+  resolveDepartmentForRecordNo,
 } from '../data/departmentsData';
-import { authFetch, getAuthToken } from './authClient';
+import {
+  AUTH_META_KEY,
+  authFetch,
+  getAuthToken,
+  getCurrentAuthUser,
+  getStaticAuthStoreSnapshot,
+  ingestRemoteAuthStoreFromManifest,
+  isStaticHostMode,
+} from './authClient';
 import {
   buildDriveDownloadUrl,
   extractDriveFileId,
@@ -179,11 +189,7 @@ export function subscribeDriveSyncStatus(listener: DriveSyncStatusListener): () 
 }
 
 function isStaticGitHubPagesHost(): boolean {
-  if (typeof window === 'undefined') return false;
-  return (
-    window.location.hostname.endsWith('github.io') ||
-    Boolean((window as unknown as { __NQAS_RAW_BRANCH_MODE__?: boolean }).__NQAS_RAW_BRANCH_MODE__)
-  );
+  return isStaticHostMode();
 }
 
 function openDriveMirrorIdb(): Promise<IDBDatabase | null> {
@@ -474,6 +480,10 @@ async function pushUpdatedManifestToGoogleDriveFromClient(
     }
     const cleanLocks = normalizeLockState(locks);
     const mergedRecordsMeta = embedLocksIntoRecordsMeta(recordsMeta, cleanLocks);
+    const authSnapshot = getStaticAuthStoreSnapshot();
+    if (authSnapshot) {
+      mergedRecordsMeta[AUTH_META_KEY] = authSnapshot as unknown as Record<string, unknown>;
+    }
     inMemoryDriveState.recordsMeta = mergedRecordsMeta;
     const payload = {
       version: 1,
@@ -684,6 +694,7 @@ async function applyAuthoritativeRemoteSnapshot(
   await pruneMirrorIdbToActiveIds(activeIds);
 
   const recordsMeta = remote.recordsMeta || {};
+  ingestRemoteAuthStoreFromManifest(recordsMeta as Record<string, unknown>);
   const pointNotes = remote.pointNotes || {};
   const lockResolution = extractLocksFromManifestPayload(remote, inMemoryDriveState.locks);
   const locks = lockResolution.locks;
@@ -698,6 +709,43 @@ async function applyAuthoritativeRemoteSnapshot(
     filesIndexByPoint: normalizedFiles,
     locks,
   };
+
+  // When running on static GitHub Pages as a Department Officer, return only that officer's department data to the UI
+  const activeUser = getCurrentAuthUser();
+  if (
+    isStaticGitHubPagesHost() &&
+    activeUser &&
+    activeUser.role === 'officer' &&
+    activeUser.departmentId !== 'all'
+  ) {
+    const deptId = activeUser.departmentId;
+    const scopedFiles: Record<string, EvidenceFile[]> = {};
+    for (const pid of Object.keys(normalizedFiles)) {
+      if (resolveDepartmentForPointId(pid) === deptId) {
+        scopedFiles[pid] = normalizedFiles[pid];
+      }
+    }
+    const scopedNotes: Record<string, string> = {};
+    for (const pid of Object.keys(pointNotes)) {
+      if (resolveDepartmentForPointId(pid) === deptId) {
+        scopedNotes[pid] = pointNotes[pid];
+      }
+    }
+    const scopedMeta: RecordMetaMap = {};
+    for (const recNo of Object.keys(recordsMeta)) {
+      if (!recNo.startsWith('__') && resolveDepartmentForRecordNo(recNo) === deptId) {
+        scopedMeta[recNo] = recordsMeta[recNo];
+      }
+    }
+    return {
+      filesByPoint: scopedFiles,
+      records: applyRecordsMetaMap(scopedMeta),
+      recordsByDept: buildAllDepartmentRecords(scopedMeta),
+      pointNotes: scopedNotes,
+      locks,
+      updatedAt,
+    };
+  }
 
   return {
     filesByPoint: normalizedFiles,

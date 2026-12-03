@@ -68,9 +68,14 @@ export interface DriveManifestState {
 }
 
 interface StoredPasswordCredential {
+  algo?: 'scrypt' | 'pbkdf2-sha256';
+  iterations?: number;
   salt: string;
   hash: string;
 }
+
+const PBKDF2_ITERATIONS = 120000;
+const PBKDF2_KEYLEN = 32;
 
 interface StoredAdminAccount {
   officerName: string;
@@ -144,6 +149,30 @@ function createEmptyAuthStore(): AuthStoreState {
   };
 }
 
+function parseStoredCredential(raw: unknown): StoredPasswordCredential | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const c = raw as Partial<StoredPasswordCredential>;
+  if (
+    typeof c.salt !== 'string' ||
+    typeof c.hash !== 'string' ||
+    c.salt.length < 16 ||
+    c.hash.length < 64
+  ) {
+    return null;
+  }
+  const algo: 'scrypt' | 'pbkdf2-sha256' =
+    c.algo === 'pbkdf2-sha256' ? 'pbkdf2-sha256' : 'scrypt';
+  const iterations =
+    algo === 'pbkdf2-sha256'
+      ? typeof c.iterations === 'number' && c.iterations >= 10000 && c.iterations <= 1000000
+        ? Math.floor(c.iterations)
+        : PBKDF2_ITERATIONS
+      : undefined;
+  return algo === 'pbkdf2-sha256'
+    ? { algo, iterations, salt: c.salt, hash: c.hash }
+    : { algo: 'scrypt', salt: c.salt, hash: c.hash };
+}
+
 function normalizeAuthStore(raw: unknown): AuthStoreState {
   const base = createEmptyAuthStore();
   if (!raw || typeof raw !== 'object') return base;
@@ -153,14 +182,7 @@ function normalizeAuthStore(raw: unknown): AuthStoreState {
   }
   if (obj.admin && typeof obj.admin === 'object') {
     const a = obj.admin as Partial<StoredAdminAccount>;
-    const cred =
-      a.credential &&
-      typeof a.credential.salt === 'string' &&
-      typeof a.credential.hash === 'string' &&
-      a.credential.salt.length >= 16 &&
-      a.credential.hash.length >= 64
-        ? { salt: a.credential.salt, hash: a.credential.hash }
-        : null;
+    const cred = parseStoredCredential(a.credential);
     if (cred || a.officerName) {
       base.admin = {
         officerName:
@@ -181,14 +203,7 @@ function normalizeAuthStore(raw: unknown): AuthStoreState {
     for (const deptId of DEPARTMENT_IDS) {
       const incoming = (obj.officers as Record<string, Partial<StoredOfficerAccount>>)[deptId];
       if (!incoming || typeof incoming !== 'object') continue;
-      const cred =
-        incoming.credential &&
-        typeof incoming.credential.salt === 'string' &&
-        typeof incoming.credential.hash === 'string' &&
-        incoming.credential.salt.length >= 16 &&
-        incoming.credential.hash.length >= 64
-          ? { salt: incoming.credential.salt, hash: incoming.credential.hash }
-          : null;
+      const cred = parseStoredCredential(incoming.credential);
       base.officers[deptId] = {
         departmentId: deptId,
         username: deptId,
@@ -246,14 +261,36 @@ function isAuthSetupRequired(): boolean {
 
 function hashPassword(plainPassword: string): StoredPasswordCredential {
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(plainPassword, salt, 64).toString('hex');
-  return { salt, hash };
+  const hash = crypto
+    .pbkdf2Sync(plainPassword, salt, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, 'sha256')
+    .toString('hex');
+  return {
+    algo: 'pbkdf2-sha256',
+    iterations: PBKDF2_ITERATIONS,
+    salt,
+    hash,
+  };
 }
 
 function verifyPasswordHash(plainPassword: string, credential: StoredPasswordCredential): boolean {
   try {
-    const derived = crypto.scryptSync(plainPassword, credential.salt, 64);
     const expected = Buffer.from(credential.hash, 'hex');
+    let derived: Buffer;
+    if (credential.algo === 'pbkdf2-sha256') {
+      const iterations =
+        typeof credential.iterations === 'number' && credential.iterations >= 10000
+          ? credential.iterations
+          : PBKDF2_ITERATIONS;
+      derived = crypto.pbkdf2Sync(
+        plainPassword,
+        credential.salt,
+        iterations,
+        expected.length || PBKDF2_KEYLEN,
+        'sha256'
+      );
+    } else {
+      derived = crypto.scryptSync(plainPassword, credential.salt, expected.length || 64);
+    }
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
   } catch {
@@ -1029,6 +1066,19 @@ async function startServer() {
         }
 
         clearFailedLogin(rateKey);
+        // Transparently upgrade legacy scrypt admin hash to cross-platform PBKDF2-SHA256
+        if (
+          envPassword.length === 0 &&
+          authoritativeAuthStore.admin?.credential &&
+          authoritativeAuthStore.admin.credential.algo !== 'pbkdf2-sha256'
+        ) {
+          const nowIso = new Date().toISOString();
+          authoritativeAuthStore.admin.credential = hashPassword(password);
+          authoritativeAuthStore.admin.updatedAt = nowIso;
+          authoritativeAuthStore.updatedAt = nowIso;
+          persistLocalAuthStore();
+          void syncManifestToGoogleDrive();
+        }
         const officerName =
           authoritativeAuthStore.admin?.officerName || 'Medical Officer I/C (PHC Bhada)';
         const designation =
@@ -1096,6 +1146,15 @@ async function startServer() {
       }
 
       clearFailedLogin(rateKey);
+      // Transparently upgrade legacy scrypt officer hash to cross-platform PBKDF2-SHA256
+      if (officer.credential && officer.credential.algo !== 'pbkdf2-sha256') {
+        const nowIso = new Date().toISOString();
+        officer.credential = hashPassword(password);
+        officer.updatedAt = nowIso;
+        authoritativeAuthStore.updatedAt = nowIso;
+        persistLocalAuthStore();
+        void syncManifestToGoogleDrive();
+      }
       const token = signSessionToken({
         username: officer.username,
         role: 'officer',
